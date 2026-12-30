@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Network monitor</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface: #fff; --ink: #191919; --ink2: #666; --grid: #e7e7e7; --axis: #c2c2c2;
+  --border: rgba(11,11,11,.1); --s1: #257de0; --s2: #f47230; --good: #0aac23; --warn: #fbb315; --bad: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c; --grid: #303030; --axis: #474747;
+    --border: rgba(255,255,255,.1); --s1: #338ced; --s2: #e76624;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 960px; margin: 0 auto; padding: 20px 16px 40px; }
+h1 { font-size: 20px; margin: 0 0 12px; }
+h2 { font-size: 15px; margin: 0; }
+p { margin: 0; }
+.note { color: var(--ink2); font-size: 13px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-top: 12px; }
+#status { display: flex; gap: 10px; align-items: baseline; }
+#status b { font-size: 17px; }
+#icon { width: 22px; height: 22px; line-height: 22px; border-radius: 50%; text-align: center; font-weight: 700; color: #fff; flex: none; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-top: 16px; }
+.controls button { font: inherit; padding: 6px 12px; border: 1px solid var(--border); background: var(--surface); color: var(--ink); border-radius: 8px; cursor: pointer; }
+.controls button[aria-pressed=true] { background: var(--ink); color: var(--surface); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-top: 12px; }
+.tiles .card { margin: 0; }
+.tile-value { font-size: 24px; font-weight: 600; }
+.legend { display: flex; gap: 16px; font-size: 13px; color: var(--ink2); margin-top: 4px; }
+.key { display: inline-block; width: 16px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 6px; }
+.plot { position: relative; margin-top: 8px; }
+svg { display: block; width: 100%; height: 200px; touch-action: pan-y; }
+svg:focus-visible { outline: 2px solid var(--s1); outline-offset: 2px; }
+svg text { fill: var(--ink2); font-size: 12px; font-variant-numeric: tabular-nums; }
+.tip { position: absolute; top: 0; pointer-events: none; background: var(--surface); border: 1px solid var(--axis); border-radius: 8px; padding: 6px 10px; font-size: 13px; white-space: nowrap; }
+.tip span { color: var(--ink2); }
+.scroll { overflow: auto; max-height: 320px; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 4px 12px 4px 0; border-bottom: 1px solid var(--grid); }
+th { color: var(--ink2); font-weight: 500; }
+summary { cursor: pointer; }
+#content.loading { opacity: .5; }
+</style>
+</head>
+<body>
+<main>
+<h1>Network monitor</h1>
+<div class="card" id="status" role="status"><span id="icon" aria-hidden="true"></span><div><b id="headline">Loading…</b><p class="note" id="detail"></p></div></div>
+<div class="controls">
+  <div role="group" aria-label="Time range">
+    <button data-hours="24">24 hours</button>
+    <button data-hours="168">7 days</button>
+    <button data-hours="720">30 days</button>
+  </div>
+  <label><input type="checkbox" id="hideBusy" checked> Leave out latency samples taken while the Pi was busy</label>
+</div>
+<div id="content">
+  <div class="tiles" id="tiles"></div>
+  <section class="card"><h2>Latency (ms)</h2><div class="legend" data-legend></div><div class="plot" id="latency"></div></section>
+  <section class="card"><h2>Packet loss (%)</h2><div class="legend" data-legend></div><div class="plot" id="loss"></div></section>
+  <section class="card"><h2>Pi download speed (Mbps)</h2><p class="note">Limited by the Pi and its Wi-Fi. This is not your full internet speed.</p><div class="plot" id="speed"></div></section>
+  <section class="card"><h2>Outages and gaps</h2><p class="note">Failures lasting two or more samples in a row, and periods with no data.</p><div class="scroll" id="events"></div></section>
+  <details class="card"><summary>Data table</summary><div class="scroll" id="table"></div></details>
+</div>
+</main>
+<script>
+"use strict";
+const MIN = 60e3, HOUR = 60 * MIN, DAY = 24 * HOUR;
+const GAP = 3 * MIN;    // samples further apart than this mean nothing was recorded
+const STALE = 5 * MIN;
+const SERIES = [["router", "Router", "var(--s1)"], ["internet", "Internet", "var(--s2)"]];
+const $ = id => document.getElementById(id);
+const cache = new Map();
+let hours = 24, latencyRows = [], speedRows = [];
+
+// ---- data ----
+function parse(text) {
+  const [head, ...lines] = text.split("\n");
+  const cols = head.split(",");
+  const rows = [];
+  for (const line of lines) {
+    const cells = line.split(",");
+    if (cells.length !== cols.length) continue;  // blank, or cut short by a power loss
+    const row = Object.fromEntries(cols.map((c, i) => [c, cells[i]]));
+    row.t = Date.parse(row.ts);
+    if (!Number.isNaN(row.t)) rows.push(row);
+  }
+  return rows;
+}
+async function load(name, isPast) {
+  if (cache.has(name)) return cache.get(name);
+  const res = await fetch("data/" + name, { cache: "no-cache" });
+  if (res.status !== 404 && !res.ok) throw new Error(name + ": HTTP " + res.status);
+  const rows = res.ok ? parse(await res.text()) : [];
+  if (isPast) cache.set(name, rows);
+  return rows;
+}
+async function loadRange(kind, len, from, to) {
+  const names = new Set();
+  for (let t = from; t < to; t += DAY) names.add(new Date(t).toISOString().slice(0, len));
+  names.add(new Date(to).toISOString().slice(0, len));
+  // The current file and the one just ended can still change; older ones cannot.
+  const settled = new Date(to - HOUR).toISOString().slice(0, len);
+  const parts = await Promise.all([...names].map(n => load(`${kind}-${n}.csv`, n < settled)));
+  return parts.flat().filter(r => r.t >= from && r.t <= to).sort((a, b) => a.t - b.t);
+}
+
+// ---- analysis ----
+const median = a => {
+  if (!a.length) return null;
+  const s = [...a].sort((x, y) => x - y), m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
+const sum = a => a.reduce((x, y) => x + y, 0);
+const reached = r => r && r.status === "ok";
+// "no_route" and "error" sent nothing, but the target was still unreachable.
+const lossOf = rows => {
+  if (!rows.length) return null;
+  return sum(rows.map(r => +r.sent ? 100 * (1 - r.received / r.sent) : 100)) / rows.length;
+};
+const latencyOf = rows => median(rows.filter(reached).map(r => +r.rtt_avg_ms));
+
+function samples(rows) {  // one entry per run, pairing its two targets
+  const by = new Map();
+  for (const r of rows) {
+    if (!by.has(r.t)) by.set(r.t, { t: r.t });
+    by.get(r.t)[r.target] = r;
+  }
+  return [...by.values()];
+}
+function stateOf(s, routerPings) {
+  if (reached(s.internet)) return "ok";  // so the router works, even if it ignored the ping
+  if (reached(s.router)) return "internet";
+  return routerPings ? "home" : "unknown";
+}
+const STATES = {
+  internet: ["Internet unreachable", "The router answered, so the problem is likely the ISP or beyond."],
+  home: ["Router unreachable", "The Pi could not reach the router: the router, the Wi-Fi, or the Pi itself."],
+  unknown: ["Internet unreachable", "This router never answers pings, so the cause can't be narrowed down."],
+  gap: ["Not recording", "No data. The Pi was off, restarting, or waiting for its clock to sync."],
+};
+function findEvents(list, routerPings) {
+  const events = [];
+  let run = null;
+  const close = () => { if (run && run.n >= 2) events.push(run); run = null; };
+  list.forEach((s, i) => {
+    const prev = list[i - 1];
+    if (prev && s.t - prev.t > GAP) {
+      close();
+      events.push({ kind: "gap", from: prev.t, to: s.t });
+    }
+    const kind = stateOf(s, routerPings);
+    if (run && run.kind !== kind) close();
+    if (kind !== "ok") {
+      run = run || { kind, from: s.t, n: 0 };
+      run.n++;
+      run.to = s.t + MIN;
+    }
+  });
+  close();
+  return events.reverse();
+}
+function bucketize(rows, from, size) {
+  const by = new Map();
+  for (const r of rows) {
+    const k = Math.floor((r.t - from) / size);
+    if (!by.has(k)) by.set(k, { router: [], internet: [] });
+    by.get(k)[r.target]?.push(r);
+  }
+  return [...by].sort((a, b) => a[0] - b[0]).map(([k, g]) => ({
+    t: from + (k + .5) * size,
+    latency: SERIES.map(([key]) => latencyOf(g[key])),
+    loss: SERIES.map(([key]) => lossOf(g[key])),
+  }));
+}
+
+// ---- formatting ----
+const num = (v, unit) => v == null ? "–" : (v > 0 && v < 10 ? v.toFixed(1) : Math.round(v)) + unit;
+const when = t => new Date(t).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const lasted = ms => {
+  const m = Math.max(1, Math.round(ms / MIN));
+  return m < 60 ? m + " min" : m < 1440 ? (m / 60).toFixed(1) + " h" : (m / 1440).toFixed(1) + " days";
+};
+function speedStatus(s) {
+  if (s === "ok") return "";
+  if (s === "timeout") return "timed out";
+  if (s === "skipped_busy") return "skipped, Pi was busy";
+  return "failed (" + s.replace("_", " ") + ")";
+}
+
+// ---- drawing (textContent only, so CSV text is never treated as HTML) ----
+function el(tag, attrs = {}, ...kids) {
+  const svg = ["svg", "path", "line", "circle", "text"].includes(tag);
+  const n = svg ? document.createElementNS("http://www.w3.org/2000/svg", tag) : document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+  n.append(...kids);
+  return n;
+}
+const key = color => el("i", { class: "key", style: "border-color:" + color });
+function table(head, rows, empty) {
+  if (!rows.length) return el("p", { class: "note" }, empty);
+  return el("table", {},
+    el("thead", {}, el("tr", {}, ...head.map(h => el("th", {}, h)))),
+    el("tbody", {}, ...rows.map(r => el("tr", {}, ...r.map(c => el("td", {}, c))))));
+}
+function niceMax(v) {
+  const p = 10 ** Math.floor(Math.log10(v));
+  return [1, 2, 4, 5, 10].map(m => m * p).find(m => m >= v);
+}
+function timeTicks(from, to) {
+  const step = to - from <= DAY ? 6 * HOUR : to - from <= 7 * DAY ? DAY : 7 * DAY;
+  const d = new Date(from);
+  d.setHours(0, 0, 0, 0);
+  const ticks = [];
+  while (+d <= to) {
+    if (+d >= from) ticks.push(+d);
+    if (step < DAY) d.setHours(d.getHours() + 6); else d.setDate(d.getDate() + step / DAY);
+  }
+  return ticks.map(t => [t, new Date(t).toLocaleString([], step < DAY ? { hour: "numeric" } : { month: "short", day: "numeric" })]);
+}
+// points: [{t, values: [one per series], note?}]
+function chart(box, label, points, series, { from, to, gap, unit, minTop, max, dots }) {
+  const W = box.clientWidth, H = 200, L = 40, R = 12, T = 10, B = 24;
+  const values = points.flatMap(p => p.values).filter(v => v != null);
+  if (!values.length) { box.replaceChildren(el("p", { class: "note" }, "No data in this period yet.")); return; }
+  const top = Math.min(max ?? Infinity, niceMax(Math.max(minTop, ...values)));
+  const x = t => L + (t - from) / (to - from) * (W - L - R);
+  const y = v => T + (1 - v / top) * (H - T - B);
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, tabindex: 0, role: "img", "aria-label": label + ". Use the left and right arrow keys to read values. The data table below has every value." });
+  for (const f of [0, .5, 1]) {
+    svg.append(
+      el("line", { x1: L, x2: W - R, y1: y(top * f), y2: y(top * f), stroke: f ? "var(--grid)" : "var(--axis)" }),
+      el("text", { x: L - 6, y: y(top * f) + 4, "text-anchor": "end" }, String(+(top * f).toFixed(2))));
+  }
+  for (const [t, text] of timeTicks(from, to)) {
+    if (x(t) > L + 20 && x(t) < W - R - 20) svg.append(el("text", { x: x(t), y: H - 6, "text-anchor": "middle" }, text));
+  }
+  series.forEach(([, , color], i) => {
+    let d = "", last = null;
+    const alone = [];
+    points.forEach((p, j) => {
+      const v = p.values[i];
+      if (v == null) { if (!dots) last = null; return; }
+      const joined = last != null && p.t - last <= gap;
+      const next = points[j + 1];
+      d += `${joined ? "L" : "M"}${x(p.t).toFixed(1)} ${y(v).toFixed(1)}`;
+      if (dots || (!joined && !(next && next.values[i] != null && next.t - p.t <= gap))) alone.push(p);
+      last = p.t;
+    });
+    svg.append(el("path", { d, fill: "none", stroke: color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+    for (const p of alone) svg.append(el("circle", { cx: x(p.t), cy: y(p.values[i]), r: 4, fill: color, stroke: "var(--surface)", "stroke-width": dots ? 2 : 0 }));
+  });
+  const cursor = el("line", { y1: T, y2: H - B, stroke: "var(--ink2)", visibility: "hidden" });
+  svg.append(cursor);
+  const tip = el("div", { class: "tip" });
+  tip.hidden = true;
+  let at = points.length;
+  const show = i => {
+    at = Math.max(0, Math.min(points.length - 1, i));
+    const p = points[at], px = x(p.t);
+    cursor.setAttribute("x1", px); cursor.setAttribute("x2", px); cursor.setAttribute("visibility", "visible");
+    tip.replaceChildren(el("span", {}, when(p.t)), ...series.map(([, name, color], j) =>
+      el("div", {}, key(color), el("b", {}, num(p.values[j], unit)), " ", el("span", {}, p.note || name))));
+    tip.hidden = false;
+    tip.style.left = Math.max(0, Math.min(W - tip.offsetWidth, px < W / 2 ? px + 10 : px - tip.offsetWidth - 10)) + "px";
+  };
+  const hide = () => { tip.hidden = true; cursor.setAttribute("visibility", "hidden"); };
+  const point = e => {
+    const t = from + (e.clientX - svg.getBoundingClientRect().left - L) / (W - L - R) * (to - from);
+    let best = 0;
+    points.forEach((p, i) => { if (Math.abs(p.t - t) < Math.abs(points[best].t - t)) best = i; });
+    show(best);
+  };
+  svg.addEventListener("pointermove", point);
+  svg.addEventListener("pointerdown", point);
+  svg.addEventListener("pointerleave", hide);
+  svg.addEventListener("blur", hide);
+  svg.addEventListener("keydown", e => {
+    if (e.key === "ArrowLeft") show(at - 1);
+    else if (e.key === "ArrowRight") show(at + 1);
+    else return;
+    e.preventDefault();
+  });
+  box.replaceChildren(svg, tip);
+}
+
+// ---- page ----
+function setStatus(level, headline, detail) {
+  $("icon").textContent = { good: "✓", warn: "!", bad: "×" }[level];
+  $("icon").style.background = `var(--${level})`;
+  $("icon").style.color = level === "warn" ? "#0b0b0b" : "#fff";
+  $("headline").textContent = headline;
+  $("detail").textContent = detail;
+}
+function render() {
+  const to = Date.now(), from = to - hours * HOUR;
+  const list = samples(latencyRows);
+  const routerPings = latencyRows.some(r => r.target === "router" && reached(r));
+
+  const last = list.at(-1);
+  if (!last) setStatus("warn", "No data yet", "Nothing was recorded in this period.");
+  else if (to - last.t > STALE) setStatus("warn", "Not recording", `Last sample ${when(last.t)}, ${lasted(to - last.t)} ago.`);
+  else {
+    // Two bad samples in a row, so one lost burst doesn't raise an alarm.
+    const [a, b] = [list.at(-2) || last, last].map(s => stateOf(s, routerPings));
+    if (b !== "ok" && a !== "ok") setStatus("bad", ...STATES[b]);
+    else setStatus("good", "Internet reachable", `Last sample ${when(last.t)}.`);
+  }
+
+  const kept = $("hideBusy").checked ? latencyRows.filter(r => r.busy !== "1") : latencyRows;
+  const of = target => kept.filter(r => r.target === target);
+  const speeds = speedRows.filter(r => r.mbps !== "");
+  const tiles = [
+    ["Router latency", num(latencyOf(of("router")), " ms"), "median"],
+    ["Internet latency", num(latencyOf(of("internet")), " ms"), "median"],
+    ["Internet jitter", num(median(of("internet").filter(reached).map(r => +r.jitter_ms)), " ms"), "median"],
+    ["Internet packet loss", num(lossOf(of("internet")), "%"), "average"],
+    ["Pi download speed", num(median(speeds.map(r => +r.mbps)), " Mbps"), "median"],
+  ];
+  $("tiles").replaceChildren(...tiles.map(([name, value, how]) => el("div", { class: "card" },
+    el("div", { class: "note" }, name), el("div", { class: "tile-value" }, value), el("div", { class: "note" }, how))));
+
+  const size = hours <= 24 ? 5 * MIN : hours <= 168 ? 30 * MIN : 2 * HOUR;
+  const buckets = bucketize(kept, from, size);
+  // Allow a few empty buckets: leaving out busy samples can empty a 5-minute one.
+  const opts = { from, to, gap: size * 2.5 };
+  chart($("latency"), "Latency over time", buckets.map(b => ({ t: b.t, values: b.latency })), SERIES, { ...opts, unit: " ms", minTop: 10 });
+  chart($("loss"), "Packet loss over time", buckets.map(b => ({ t: b.t, values: b.loss })), SERIES, { ...opts, unit: "%", minTop: 5, max: 100 });
+  chart($("speed"), "Download speed over time",
+    speedRows.map(r => ({ t: r.t, values: [r.mbps === "" ? null : +r.mbps], note: speedStatus(r.status) })),
+    [["speed", "Download", "var(--s1)"]], { from, to, gap: 13 * HOUR, unit: " Mbps", minTop: 10, dots: true });
+
+  $("events").replaceChildren(table(["Started", "Lasted", "What", "Likely cause"],
+    findEvents(list, routerPings).map(e => [when(e.from), lasted(e.to - e.from), ...STATES[e.kind]]),
+    "None in this period."));
+  $("table").replaceChildren(
+    table(["Time", "Router ms", "Internet ms", "Router loss", "Internet loss"],
+      [...buckets].reverse().map(b => [when(b.t), num(b.latency[0], ""), num(b.latency[1], ""), num(b.loss[0], "%"), num(b.loss[1], "%")]), "No latency data."),
+    table(["Download test", "Mbps", "Result"], [...speedRows].reverse().map(r => [when(r.t), num(r.mbps === "" ? null : +r.mbps, ""), speedStatus(r.status) || "ok"]), "No download tests."));
+}
+let request = 0;
+async function refresh() {
+  const mine = ++request, to = Date.now(), from = to - hours * HOUR;
+  try {
+    const [a, b] = await Promise.all([loadRange("latency", 10, from, to), loadRange("bandwidth", 7, from, to)]);
+    if (mine !== request) return;  // a newer range was picked meanwhile
+    latencyRows = a; speedRows = b;
+    render();
+  } catch (e) {
+    if (mine === request) setStatus("warn", "Can't load data", String(e.message || e));
+  }
+  if (mine === request) $("content").classList.remove("loading");
+}
+function pick(h) {
+  hours = h;
+  for (const b of document.querySelectorAll("[data-hours]")) b.setAttribute("aria-pressed", +b.dataset.hours === h);
+  $("content").classList.add("loading");
+  refresh();
+}
+for (const n of document.querySelectorAll("[data-legend]")) n.append(...SERIES.map(([, name, color]) => el("span", {}, key(color), name)));
+for (const b of document.querySelectorAll("[data-hours]")) b.addEventListener("click", () => pick(+b.dataset.hours));
+$("hideBusy").addEventListener("change", render);
+let width = innerWidth;
+addEventListener("resize", () => { if (innerWidth !== width) { width = innerWidth; render(); } });
+setInterval(() => { if (!document.hidden) refresh(); }, MIN);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+pick(24);
+</script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+[Unit]
+Description=Measure latency and packet loss to the router and the internet
+
+[Service]
+Type=oneshot
+User=netmon
+EnvironmentFile=-/etc/network-monitor.conf
+# Lets ping open its socket whichever way the OS grants that permission.
+AmbientCapabilities=CAP_NET_RAW
+ExecStart=/usr/local/lib/network-monitor/latency.sh
+TimeoutStartSec=40
+Nice=10
+IOSchedulingClass=idle
+# Drops systemd's start/finish messages: thousands of journal lines a day on an SD card.
+LogLevelMax=notice

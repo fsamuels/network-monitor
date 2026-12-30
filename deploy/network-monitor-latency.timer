@@ -1,0 +1,10 @@
+[Unit]
+Description=Run network-monitor-latency.service every minute
+
+[Timer]
+# :40 avoids the timelapse jobs, which start at :00 and :20.
+OnCalendar=*:*:40
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

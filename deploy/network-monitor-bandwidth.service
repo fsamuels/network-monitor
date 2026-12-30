@@ -1,0 +1,12 @@
+[Unit]
+Description=Time one small capped download
+
+[Service]
+Type=oneshot
+User=netmon
+EnvironmentFile=-/etc/network-monitor.conf
+ExecStart=/usr/local/lib/network-monitor/bandwidth.sh
+TimeoutStartSec=90
+Nice=10
+IOSchedulingClass=idle
+LogLevelMax=notice

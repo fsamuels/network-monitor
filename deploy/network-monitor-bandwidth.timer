@@ -1,0 +1,11 @@
+[Unit]
+Description=Run network-monitor-bandwidth.service four times a day
+
+[Timer]
+# Local time. :07:20 falls between the 15-minute timelapse captures, and 19:07
+# samples the evening peak.
+OnCalendar=*-*-* 01,07,13,19:07:20
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
